@@ -5,6 +5,7 @@ import {
   AtSign,
   Building2,
   CarFront,
+  Crown,
   Eye,
   EyeOff,
   Loader2,
@@ -55,6 +56,12 @@ const ACCOUNT_TYPES: {
     label: 'Admin',
     icon: ShieldCheck,
     hint: 'Full platform access: customers, managers, infrastructure and security logs.',
+  },
+  {
+    id: 'super_admin',
+    label: 'Super Admin',
+    icon: Crown,
+    hint: 'Platform owner access: every location, owner account, audit trail and dispute.',
   },
 ];
 
@@ -248,10 +255,10 @@ export function AuthModal({ onClose, initialMode = 'signin', standalone = false 
         </div>
 
         <div className="slotix-stagger p-5 sm:p-6 space-y-5">
-          {/* Account Type — Customer / Manager / Admin */}
+          {/* Account Type — Customer / Manager / Admin / Super Admin */}
           <div className="space-y-2">
             <span className="text-xs font-medium text-[#8B9BA3]">Sign in as</span>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#111A1E] border border-[#222A2E]">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl bg-[#111A1E] border border-[#222A2E]">
               {ACCOUNT_TYPES.map((type) => {
                 const TypeIcon = type.icon;
                 const selected = accountType === type.id;
@@ -526,9 +533,10 @@ export function AuthModal({ onClose, initialMode = 'signin', standalone = false 
             </button>
           </form>
 
-          {mode === 'register' && accountType === 'admin' && (
+          {mode === 'register' && (accountType === 'admin' || accountType === 'super_admin') && (
             <p className="text-[11px] text-amber-200/90 text-center leading-relaxed">
-              Admin accounts are limited to authorized administrator emails.
+              {accountType === 'super_admin' ? 'Super Admin' : 'Admin'} accounts are limited to
+              authorized owner emails.
             </p>
           )}
 

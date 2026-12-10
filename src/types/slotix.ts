@@ -1,4 +1,4 @@
-export type AppRole = 'normal_user' | 'parking_manager' | 'admin';
+export type AppRole = 'normal_user' | 'parking_manager' | 'admin' | 'super_admin';
 
 export interface UserProfile {
   id: number;

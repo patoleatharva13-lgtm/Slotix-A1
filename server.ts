@@ -14,6 +14,7 @@ import { paymentUserRouter, paymentWebhookRouter } from './src/server/routes/pay
 import { userExtrasRouter } from './src/server/routes/userExtrasRoutes.ts';
 import { managerOpsRouter } from './src/server/routes/managerOpsRoutes.ts';
 import { adminConfigRouter } from './src/server/routes/adminConfigRoutes.ts';
+import { superAdminRouter } from './src/server/routes/superAdminRoutes.ts';
 import { cameraRouter } from './src/server/routes/cameraRoutes.ts';
 import { startAllEnabledCameras } from './src/server/anpr/rtspScanner.ts';
 import { cctvEventsRouter } from './src/server/routes/cctvEventsRoutes.ts';
@@ -115,6 +116,7 @@ export async function createSlotixApp() {
   app.use('/api/anpr', anprRouter);
   app.use('/api/admin/config', adminConfigRouter);
   app.use('/api/admin', adminRouter);
+  app.use('/api/super-admin', superAdminRouter);
   app.use('/api', qrRouter);
   app.use('/api', userExtrasRouter);
   app.use('/api', userRouter);

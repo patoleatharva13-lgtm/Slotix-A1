@@ -23,19 +23,21 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
 
 /** The three account types the sign-in page offers. */
-const ACCOUNT_TYPES = ['customer', 'manager', 'admin'] as const;
+const ACCOUNT_TYPES = ['customer', 'manager', 'admin', 'super_admin'] as const;
 type AccountType = (typeof ACCOUNT_TYPES)[number];
 
-const ROLE_FOR_ACCOUNT_TYPE: Record<AccountType, 'normal_user' | 'parking_manager' | 'admin'> = {
+const ROLE_FOR_ACCOUNT_TYPE: Record<AccountType, 'normal_user' | 'parking_manager' | 'admin' | 'super_admin'> = {
   customer: 'normal_user',
   manager: 'parking_manager',
   admin: 'admin',
+  super_admin: 'super_admin',
 };
 
 const ACCOUNT_TYPE_LABEL: Record<AccountType, string> = {
   customer: 'Customer',
   manager: 'Manager',
   admin: 'Admin',
+  super_admin: 'Super Admin',
 };
 
 function readAccountType(value: unknown): AccountType | null {
@@ -96,7 +98,7 @@ localAuthRouter.post('/register', async (req, res) => {
   }
   // Self-service sign-up never creates an administrator unless the address is an
   // authorized one (ADMIN_EMAILS / the built-in owner list).
-  if (accountType === 'admin' && !isOwnerAdminEmail(email)) {
+  if ((accountType === 'admin' || accountType === 'super_admin') && !isOwnerAdminEmail(email)) {
     return res.status(403).json({
       error:
         'Admin accounts can only be created for authorized administrator emails. Create a Customer or Manager account instead.',
@@ -129,11 +131,14 @@ localAuthRouter.post('/register', async (req, res) => {
     }
 
     const passwordHash = await hashPassword(password);
-    const role = isOwnerAdminEmail(email)
-      ? 'admin'
-      : accountType
-        ? ROLE_FOR_ACCOUNT_TYPE[accountType]
-        : 'normal_user';
+    const role =
+      accountType === 'super_admin' && isOwnerAdminEmail(email)
+        ? 'super_admin'
+        : isOwnerAdminEmail(email)
+          ? 'admin'
+          : accountType
+            ? ROLE_FOR_ACCOUNT_TYPE[accountType]
+            : 'normal_user';
 
     let profileRow = existingByEmail[0];
     if (profileRow) {

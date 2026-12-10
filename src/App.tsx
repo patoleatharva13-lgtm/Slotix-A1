@@ -12,6 +12,8 @@ import { ParkingBookingDashboard } from './features/bookings/ParkingBookingDashb
 import { UserSection, UserWorkspace } from './features/user/UserWorkspace';
 import { ManagerSection, ManagerWorkspace } from './features/manager/ManagerWorkspace';
 import { AdminSection, AdminWorkspace } from './features/admin/AdminWorkspace';
+import { SuperAdminLayout } from './features/superadmin/SuperAdminLayout';
+import { SuperAdminSignIn } from './features/superadmin/SuperAdminSignIn';
 import { AppRole, ParkingLocation } from './types/slotix';
 
 const HASH_TO_NAV: Record<string, ShellNavId> = {
@@ -137,7 +139,7 @@ const ADMIN_NAV_TO_SECTION: Partial<Record<ShellNavId, AdminSection>> = {
 
 /** Landing workspace for a signed-in role: dashboard first, never the sign-in page. */
 function roleHomeNav(role: AppRole): ShellNavId {
-  if (role === 'admin') return 'admin_management';
+  if (role === 'admin' || role === 'super_admin') return 'admin_management';
   if (role === 'parking_manager') return 'manager';
   return 'my_parking';
 }
@@ -163,6 +165,10 @@ function SlotixShell() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  // The owner console has its own shell, so it is tracked by hash, not by nav.
+  const [superAdminRoute, setSuperAdminRoute] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.location.hash.startsWith('#super-admin') : false
+  );
 
   const navigateTo = useCallback((nextNav: ShellNavId) => {
     setActiveNavState(nextNav);
@@ -170,6 +176,18 @@ function SlotixShell() {
     if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
       window.history.pushState(null, '', targetHash);
     }
+  }, []);
+
+  useEffect(() => {
+    const syncSuperAdminRoute = () => {
+      setSuperAdminRoute(window.location.hash.startsWith('#super-admin'));
+    };
+    window.addEventListener('hashchange', syncSuperAdminRoute);
+    window.addEventListener('popstate', syncSuperAdminRoute);
+    return () => {
+      window.removeEventListener('hashchange', syncSuperAdminRoute);
+      window.removeEventListener('popstate', syncSuperAdminRoute);
+    };
   }, []);
 
   // Support browser back/forward navigation cleanly (including returning to root empty hash)
@@ -214,6 +232,8 @@ function SlotixShell() {
   // Enforce strict role routing boundaries once initial auth session check finishes
   useEffect(() => {
     if (loading) return;
+    // The owner console has its own shell and hash space (#super-admin/...).
+    if (effectiveRole === 'super_admin') return;
     if (isAdminNav && effectiveRole !== 'admin') {
       navigateTo(roleHomeNav(effectiveRole));
     } else if (isManagerNav && !canViewManagerWorkspace) {
@@ -288,6 +308,16 @@ function SlotixShell() {
   }
 
   if (!profile) {
+    if (superAdminRoute) {
+      return (
+        <SuperAdminSignIn
+          onExit={() => {
+            window.history.replaceState(null, '', '#book');
+            setSuperAdminRoute(false);
+          }}
+        />
+      );
+    }
     return (
       <div className="relative isolate min-h-screen overflow-hidden bg-[#0B1215]">
         <div className="slotix-aurora" aria-hidden="true" />
@@ -298,6 +328,18 @@ function SlotixShell() {
         )}
         <AuthModal standalone onClose={() => undefined} />
       </div>
+    );
+  }
+
+  // Platform owner console: its own sidebar and top bar, no shared shell.
+  if (effectiveRole === 'super_admin') {
+    return (
+      <SuperAdminLayout
+        profile={profile}
+        onLogout={() => {
+          void handleLogout();
+        }}
+      />
     );
   }
 

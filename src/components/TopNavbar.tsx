@@ -49,6 +49,7 @@ const ROLE_LABEL: Record<AppRole, string> = {
   admin: 'Admin',
   parking_manager: 'Manager',
   normal_user: 'Customer',
+  super_admin: 'Super Admin',
 };
 
 const WORKSPACE_OPTIONS: Array<{

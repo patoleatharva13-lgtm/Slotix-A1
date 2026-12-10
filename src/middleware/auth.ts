@@ -8,7 +8,7 @@ import { mapDatabaseError } from '../server/dbErrors.ts';
 import { getOwnerAdminEmails } from '../server/ownerAdmins.ts';
 import { isLocalSessionToken, readLocalSessionToken } from '../server/localAuth.ts';
 
-export type AppRole = 'normal_user' | 'parking_manager' | 'admin';
+export type AppRole = 'normal_user' | 'parking_manager' | 'admin' | 'super_admin';
 export interface ProfileRecord {
   id: number;
   uid: string;
@@ -117,7 +117,10 @@ export async function getOrCreateProfile(decoded: DecodedIdToken): Promise<Profi
 }
 
 async function attachLocationScope(req: AuthRequest, profile: ProfileRecord): Promise<void> {
-  if (
+  if (profile.role === 'super_admin' || req.effectiveRole === 'super_admin') {
+    // The platform owner sees every facility, so no location scope is applied.
+    req.assignedLocationIds = [];
+  } else if (
     profile.role === 'parking_manager' ||
     (profile.role === 'admin' && req.effectiveRole === 'parking_manager')
   ) {

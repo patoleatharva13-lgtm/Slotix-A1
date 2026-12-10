@@ -16,7 +16,6 @@ import {
   HelpCircle,
   LifeBuoy,
   LayoutDashboard,
-  Lock,
   LogIn,
   LogOut,
   MapPin,
@@ -32,7 +31,7 @@ import {
 } from 'lucide-react';
 import { AppRole, UserProfile } from '../types/slotix';
 import { SlotixLogo } from './ui/SlotixUI';
-import { useToast } from './Toast';
+import { ROLE_HOME_NAV, ROLE_SECTION } from '../lib/roleAccess';
 import { CommandPalette, PaletteDestination } from './CommandPalette';
 import { TopNavbar } from './TopNavbar';
 
@@ -85,19 +84,6 @@ function toSentenceCase(label: string): string {
     })
     .join(' ');
 }
-
-/**
- * A destination is shown to everyone; `lock` explains what would unlock it.
- * Server RBAC is unchanged — a locked entry never sends a request until the
- * account signs in or switches into the workspace it belongs to.
- */
-type ItemLock = 'auth' | 'manager' | 'admin' | null;
-
-const LOCK_HINTS: Record<Exclude<ItemLock, null>, string> = {
-  auth: 'Sign in to open this workspace',
-  manager: 'Manager workspace — sign in with a manager account, or switch to the Manager view',
-  admin: 'Admin workspace — admin access required',
-};
 
 /** One sidebar row. Presentation is derived; this object is data only. */
 export interface NavItem {
@@ -153,7 +139,6 @@ export function AppShell({
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const { notify } = useToast();
   // Tooltip for a collapsed rail icon. Fixed positioned so the rail cannot clip it.
   const [railTooltip, setRailTooltip] = useState<{ id: ShellNavId; top: number } | null>(null);
   // The header border tightens once the content scrolls past 8px.
@@ -442,6 +427,19 @@ export function AppShell({
     return groups;
   }, []);
 
+  // Strict RBAC: a role sees only its own section. The other two sections are
+  // filtered out before render, so they never reach the DOM.
+  const roleSection = ROLE_SECTION[effectiveRole];
+  const homeNav = ROLE_HOME_NAV[effectiveRole] ?? 'my_parking';
+  const visiblePrimaryItems = useMemo(
+    () => (roleSection === 'customer' ? primaryItems : []),
+    [primaryItems, roleSection]
+  );
+  const visibleGroups = useMemo(
+    () => navGroups.filter((group) => group.id === roleSection),
+    [navGroups, roleSection]
+  );
+
   // Auto-open the parent group whenever activeNav changes to one of its children
   useEffect(() => {
     const ownerGroup = navGroups.find((g) => g.items.some((item) => item.id === activeNav));
@@ -451,26 +449,20 @@ export function AppShell({
   }, [activeNav, navGroups]);
 
   const allDestinations = useMemo(
-    () => [...primaryItems, ...navGroups.flatMap((g) => g.items)],
-    [primaryItems, navGroups]
+    () => [...visiblePrimaryItems, ...visibleGroups.flatMap((g) => g.items)],
+    [visiblePrimaryItems, visibleGroups]
   );
 
-  const currentDest = allDestinations.find((d) => d.id === activeNav) || primaryItems[0];
+  const currentDest = allDestinations.find((d) => d.id === activeNav) ?? allDestinations[0];
   const activeGroupLabel =
-    navGroups.find((group) => group.items.some((item) => item.id === activeNav))?.label ??
-    'Parking';
+    visibleGroups.find((group) => group.items.some((item) => item.id === activeNav))?.label ??
+    'Workspace';
 
-  // Compact mobile bottom bar destinations (4 quick routes + Menu/Sign In)
-  const mobileBarDestinations: NavItem[] = useMemo(() => {
-    const quick: NavItem[] = [...primaryItems];
-    if (profile) {
-      const customerGroup = navGroups.find((g) => g.id === 'customer');
-      if (customerGroup) {
-        quick.push(customerGroup.items[0], customerGroup.items[1]);
-      }
-    }
-    return quick.slice(0, 4);
-  }, [primaryItems, navGroups, profile]);
+  // Compact mobile bottom bar destinations: the role's own first four routes.
+  const mobileBarDestinations: NavItem[] = useMemo(
+    () => allDestinations.slice(0, 4),
+    [allDestinations]
+  );
 
   const handleNavClick = (id: ShellNavId) => {
     onSelectNav(id);
@@ -481,59 +473,17 @@ export function AppShell({
     setOpenGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
   };
 
-  const itemLock = (id: ShellNavId): ItemLock => {
-    if (id === 'book_parking' || id === 'discover') return null;
-    if (id === 'manager' || id.startsWith('manager_')) {
-      if (effectiveRole === 'parking_manager') return null;
-      // A full admin session opens the manager workspace directly; there is no
-      // need to switch the session's role (which would lock the admin console).
-      if (profile?.role === 'admin' && effectiveRole === 'admin') return null;
-      return profile ? 'manager' : 'auth';
-    }
-    if (id.startsWith('admin_')) {
-      if (effectiveRole === 'admin') return null;
-      return profile ? 'admin' : 'auth';
-    }
-    return profile ? null : 'auth';
-  };
-
-  const handleLockedNavigation = (lock: Exclude<ItemLock, null>) => {
-    if (!profile) {
-      setMobileMenuOpen(false);
-      onOpenAuthModal();
-      return;
-    }
-    // An admin is only locked out while deliberately previewing another role;
-    // clicking the section restores the admin view the header select shows.
-    if (profile.role === 'admin') {
-      onSwitchAdminRole('admin');
-      return;
-    }
-    // Customers and managers cannot enter another workspace, so say which account
-    // the locked section needs instead of leaving the click with no effect.
-    setMobileMenuOpen(false);
-    notify(
-      lock === 'admin'
-        ? 'Admin features are locked. Sign in with an admin account to open this section.'
-        : 'Manager features are locked. Sign in with a manager account to open this section.',
-      'info'
-    );
-  };
-
   const paletteDestinations: PaletteDestination[] = useMemo(
     () =>
       allDestinations.map((destination) => ({
         id: destination.id,
         label: destination.label,
         group:
-          navGroups.find((group) => group.items.some((item) => item.id === destination.id))
+          visibleGroups.find((group) => group.items.some((item) => item.id === destination.id))
             ?.label ?? 'Quick links',
         icon: destination.icon,
-        locked: itemLock(destination.id) !== null,
       })),
-    // itemLock is derived from the session, so those inputs drive the flags.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allDestinations, navGroups, effectiveRole, profile]
+    [allDestinations, visibleGroups]
   );
 
   const reducedMotion = useReducedMotion();
@@ -558,7 +508,6 @@ export function AppShell({
   ) => {
     const Icon = item.icon;
     const active = activeNav === item.id;
-    const lock = itemLock(item.id);
 
     const showRailTip = (element: HTMLElement) => {
       if (!compact || scope !== 'desktop') return;
@@ -571,11 +520,9 @@ export function AppShell({
         key={item.id}
         type="button"
         whileTap={reducedMotion ? undefined : { scale: 0.985 }}
-        title={!compact && lock ? LOCK_HINTS[lock] : undefined}
         aria-current={active ? 'page' : undefined}
         aria-label={compact ? item.label : undefined}
-        aria-disabled={Boolean(lock)}
-        onClick={() => (lock ? handleLockedNavigation(lock) : handleNavClick(item.id))}
+        onClick={() => handleNavClick(item.id)}
         onMouseEnter={(event) => showRailTip(event.currentTarget)}
         onMouseLeave={() => setRailTooltip(null)}
         onFocus={(event) => showRailTip(event.currentTarget)}
@@ -587,9 +534,7 @@ export function AppShell({
         } ${
           active
             ? 'text-[#F4F8F9]'
-            : lock
-              ? 'text-[#5C6D75]'
-              : 'text-[#8B9BA3] hover:bg-[#162228] hover:text-white'
+            : 'text-[#8B9BA3] hover:bg-[#162228] hover:text-white'
         }`}
       >
         {active && (
@@ -620,9 +565,6 @@ export function AppShell({
             className="relative z-10 flex min-w-0 flex-1 items-center gap-2"
           >
             <span className="truncate">{item.label}</span>
-            {lock && (
-              <Lock aria-hidden="true" className="ml-auto h-3 w-3 shrink-0 text-[#5C6D75]" />
-            )}
           </motion.span>
         )}
       </motion.button>
@@ -658,17 +600,20 @@ export function AppShell({
       className="obs-scroll flex-1 overflow-y-auto overflow-x-hidden px-3 py-3"
       aria-label="Main navigation"
     >
-      {/* Primary actions sit above the groups, split by a hairline. */}
-      <div className="space-y-0.5">
-        {primaryItems.map((item) => renderNavItem(item, compact, scope, true))}
-      </div>
+      {/* Role-owned destinations only: other roles render nothing here. */}
+      {visiblePrimaryItems.length > 0 && (
+        <>
+          <div className="space-y-0.5">
+            {visiblePrimaryItems.map((item) => renderNavItem(item, compact, scope, true))}
+          </div>
+          <div
+            className={`my-3 h-px bg-white/[0.07] ${compact ? 'mx-auto w-6' : 'w-full'}`}
+            aria-hidden="true"
+          />
+        </>
+      )}
 
-      <div
-        className={`my-3 h-px bg-white/[0.07] ${compact ? 'mx-auto w-6' : 'w-full'}`}
-        aria-hidden="true"
-      />
-
-      {navGroups.map((group) => {
+      {visibleGroups.map((group) => {
         const GroupIcon = group.icon;
         const isGroupActive = group.items.some((i) => i.id === activeNav);
         const isExpanded = openGroups[group.id];
@@ -817,7 +762,7 @@ export function AppShell({
         >
           <button
             type="button"
-            onClick={() => handleNavClick('book_parking')}
+            onClick={() => handleNavClick(homeNav)}
             className="flex min-w-0 items-center gap-2.5 rounded-lg cursor-pointer"
             aria-label="Slotix AI home"
           >
@@ -1032,11 +977,7 @@ export function AppShell({
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         destinations={paletteDestinations}
-        onSelectDestination={(id) => {
-          const lock = itemLock(id as ShellNavId);
-          if (lock) handleLockedNavigation(lock);
-          else handleNavClick(id as ShellNavId);
-        }}
+        onSelectDestination={(id) => handleNavClick(id as ShellNavId)}
         onSelectFacility={(locationId) => {
           window.dispatchEvent(
             new CustomEvent('slotix:select-facility', { detail: { locationId } })

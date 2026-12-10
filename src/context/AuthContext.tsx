@@ -20,7 +20,7 @@ import {
 import { AppRole, AssignedLocationSummary, AuthMeResponse, UserProfile } from '../types/slotix';
 
 /** The account types offered on the sign-in page. */
-export type AccountType = 'customer' | 'manager' | 'admin';
+export type AccountType = 'customer' | 'manager' | 'admin' | 'super_admin';
 
 export interface RegisterInput {
   fullName: string;
@@ -70,6 +70,21 @@ function toAuthFlowError(err: unknown): AuthFlowError {
   const code = (err as { code?: string })?.code;
   if (typeof code === 'string' && code) error.firebaseCode = code;
   return error;
+}
+
+/**
+ * Refuses a session that is not a platform owner. Runs right after sign-in so a
+ * customer cannot open the Super Admin console by picking that tab.
+ */
+async function assertSuperAdminAccess(clear: () => void): Promise<void> {
+  const me = await apiRequest<AuthMeResponse>('/api/me');
+  if (me.profile.role !== 'super_admin') {
+    clear();
+    await signOut(auth).catch(() => undefined);
+    throw new Error(
+      'Access denied. This account is not a Super Admin / Platform Owner account.'
+    );
+  }
 }
 
 function formatFirebaseAuthError(err: unknown): string {
@@ -248,15 +263,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (!ok) {
             throw new Error('Signed in, but your profile could not be loaded. Please retry.');
           }
+          if (accountType === 'super_admin') {
+            await assertSuperAdminAccess(clearAuthorizedState);
+          }
           return;
         }
         await signInWithEmailAndPassword(auth, normalizedEmail, password);
+        if (accountType === 'super_admin') {
+          await assertSuperAdminAccess(clearAuthorizedState);
+        }
       } catch (err) {
         setAuthError(formatFirebaseAuthError(err));
         throw toAuthFlowError(err);
       }
     },
-    [localAuthEnabled, fetchServerProfile, setLocalSessionToken]
+    [localAuthEnabled, fetchServerProfile, setLocalSessionToken, clearAuthorizedState]
   );
 
   const registerWithEmail = useCallback(
