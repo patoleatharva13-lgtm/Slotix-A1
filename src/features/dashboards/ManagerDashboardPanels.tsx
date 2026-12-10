@@ -105,7 +105,7 @@ export interface ManagerAnalyticsSnapshot {
     bookingsPercent: number | null;
     entriesPercent: number | null;
     revenuePercent: number | null;
-  };
+  } | null;
   utilization: Array<{
     locationId: number;
     totalSlots: number;
@@ -489,7 +489,8 @@ export function ManagerDashboardPanels({
           subtitle="Verified revenue and bookings created · last 14 days"
           icon={TrendingUp}
           action={
-            analytics?.comparison.revenuePercent !== undefined && analytics ? (
+            analytics?.comparison?.revenuePercent !== undefined &&
+            analytics?.comparison?.revenuePercent !== null ? (
               <StatusPill tone={(analytics.comparison.revenuePercent ?? 0) >= 0 ? 'emerald' : 'rose'}>
                 {trendLabel(analytics.comparison.revenuePercent) ?? 'No prior data'}
               </StatusPill>

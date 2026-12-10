@@ -11,6 +11,7 @@ const EXIT_ALREADY_RUNNING = 2;
 let child: ChildProcess | null = null;
 let restartTimer: NodeJS.Timeout | null = null;
 let stopping = false;
+let restarting = false;
 let backoffMs = 2_000;
 let restarts = 0;
 
@@ -79,7 +80,7 @@ function spawnWorker(): void {
     return;
   }
 
-  const detector = (process.env.ANPR_DETECTOR_MODEL || 'yolo-v9-t-384-license-plate-end2end').trim();
+  const detector = (process.env.ANPR_DETECTOR_MODEL || 'yolo-v9-s-608-license-plate-end2end').trim();
   const ocr = (process.env.ANPR_OCR_MODEL || 'cct-s-v2-global-model').trim();
   const maxWidth = process.env.ANPR_MAX_WIDTH?.trim() || '800';
   const confidence = process.env.ANPR_CONFIDENCE?.trim() || '0.58';
@@ -109,8 +110,9 @@ function spawnWorker(): void {
   });
 
   child.on('exit', (code, signal) => {
-    const wasStopping = stopping;
+    const wasStopping = stopping || restarting;
     child = null;
+    if (restarting) restarting = false;
     if (wasStopping) return;
 
     restarts += 1;
@@ -160,6 +162,30 @@ export function stopAnprWorkerSupervisor(): void {
     }
   }
   child = null;
+}
+
+/**
+ * Kill and respawn the Python worker. A restart clears its in-memory cooldown
+ * and plate-vote buffers, so a newly uploaded video is scanned at once.
+ */
+export function restartAnprWorkerSupervisor(): void {
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
+  if (child && child.exitCode === null) {
+    restarting = true;
+    console.log('[ANPR Worker] Restart requested. Stopping the worker process.');
+    try {
+      child.kill();
+    } catch {
+      // Already gone.
+    }
+  }
+  child = null;
+  stopping = false;
+  backoffMs = 2_000;
+  scheduleRestart(1_000, 'Restart requested.');
 }
 
 export function anprWorkerSupervisorStatus(): {

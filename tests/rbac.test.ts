@@ -18,7 +18,7 @@ interface MockProfileRow {
   email: string;
   fullName: string;
   phone: string;
-  role: 'normal_user' | 'parking_manager' | 'admin';
+  role: 'normal_user' | 'parking_manager' | 'admin' | 'super_admin';
   status: string;
 }
 
@@ -57,6 +57,15 @@ const USERS_BY_UID: Record<string, MockProfileRow> = {
     fullName: 'Platform Admin',
     phone: '',
     role: 'admin',
+    status: 'active',
+  },
+  'uid-super-admin-1': {
+    id: 501,
+    uid: 'uid-super-admin-1',
+    email: 'owner@slotix.test',
+    fullName: 'Platform Owner',
+    phone: '',
+    role: 'super_admin',
     status: 'active',
   },
   'uid-suspended-1': {
@@ -418,5 +427,28 @@ describe('Phase 2: Authentication, RBAC & IDOR Verification', () => {
       },
     });
     assert.equal(mgrWhilePreviewingUser.status, 403);
+  });
+
+  it('Platform Owner: accepts owner role routes and blocks owner spoofing', async () => {
+    const ownerOverview = await fetch(`${baseUrl}/api/super-admin/overview`, {
+      headers: { Authorization: 'Bearer uid-super-admin-1' },
+    });
+    assert.equal(ownerOverview.status, 200);
+
+    const ownerWithNormalPreview = await fetch(`${baseUrl}/api/super-admin/users`, {
+      headers: {
+        Authorization: 'Bearer uid-super-admin-1',
+        'x-slotix-role-view': 'normal_user',
+      },
+    });
+    assert.equal(ownerWithNormalPreview.status, 200);
+
+    const spoofedOwner = await fetch(`${baseUrl}/api/super-admin/overview`, {
+      headers: {
+        Authorization: 'Bearer uid-normal-1',
+        'x-slotix-role-view': 'super_admin',
+      },
+    });
+    assert.equal(spoofedOwner.status, 403);
   });
 });

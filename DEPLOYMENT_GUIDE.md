@@ -52,6 +52,13 @@ Optional tuning: `ANPR_SAMPLE_SECONDS` (default 0.4),
 `ANPR_COOLDOWN_SECONDS` (default 5), `ANPR_CONFIDENCE` (default 0.65),
 `ANPR_RECONNECT_SECONDS` (default 3), `ANPR_PREVIEW_SECONDS` (default 5).
 
+Accuracy tuning: `ANPR_DETECTOR_MODEL` (default
+`yolo-v9-s-608-license-plate-end2end`), `ANPR_DETECT_WIDTH` (640),
+`ANPR_PLATE_PADDING` (0.12), `ANPR_BLUR_THRESHOLD` (30),
+`ANPR_RETRY_CONFIDENCE` (0.80), `ANPR_CONSENSUS_WINDOW_SECONDS` (1.5),
+`ANPR_CONSENSUS_MIN_VOTES` (2), `ANPR_CAMERA_REFRESH_SECONDS` (2),
+`ANPR_WORKER_STOP_TIMEOUT` (8).
+
 ## 5. Cameras
 
 Add a camera in the Manager console. The source field accepts:

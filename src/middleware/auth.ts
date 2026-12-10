@@ -65,7 +65,7 @@ export async function getOrCreateProfile(decoded: DecodedIdToken): Promise<Profi
   const displayName = decoded.name || email.split('@')[0] || 'Slotix User';
   const ownerAdmins = getOwnerAdminEmails();
   const isVerifiedAdminEmail = decoded.email_verified === true && ownerAdmins.has(email);
-  const defaultRole: AppRole = isVerifiedAdminEmail ? 'admin' : 'normal_user';
+  const defaultRole: AppRole = isVerifiedAdminEmail ? 'super_admin' : 'normal_user';
 
   try {
     const existingByUid = await db
@@ -75,6 +75,25 @@ export async function getOrCreateProfile(decoded: DecodedIdToken): Promise<Profi
       .limit(1);
 
     if (existingByUid.length > 0) {
+      if (existingByUid[0].status === 'invited') {
+        const accepted = await db
+          .update(profiles)
+          .set({ status: 'active', updatedAt: new Date() })
+          .where(eq(profiles.id, existingByUid[0].id))
+          .returning();
+        if (accepted.length > 0) return toProfileRecord(accepted[0]);
+      }
+      if (
+        isVerifiedAdminEmail &&
+        existingByUid[0].role !== 'super_admin'
+      ) {
+        const promoted = await db
+          .update(profiles)
+          .set({ role: 'super_admin', email, updatedAt: new Date() })
+          .where(eq(profiles.id, existingByUid[0].id))
+          .returning();
+        if (promoted.length > 0) return toProfileRecord(promoted[0]);
+      }
       return toProfileRecord(existingByUid[0]);
     }
 
@@ -85,9 +104,11 @@ export async function getOrCreateProfile(decoded: DecodedIdToken): Promise<Profi
       .limit(1);
 
     if (existingByEmail.length > 0 && decoded.email_verified === true) {
+      const promotedRole: AppRole = isVerifiedAdminEmail ? 'super_admin' : (existingByEmail[0].role as AppRole);
+      const acceptedStatus = existingByEmail[0].status === 'invited' ? 'active' : existingByEmail[0].status;
       const updated = await db
         .update(profiles)
-        .set({ uid: decoded.uid, updatedAt: new Date() })
+        .set({ uid: decoded.uid, role: promotedRole, status: acceptedStatus, updatedAt: new Date() })
         .where(eq(profiles.id, existingByEmail[0].id))
         .returning();
       return toProfileRecord(updated[0]);

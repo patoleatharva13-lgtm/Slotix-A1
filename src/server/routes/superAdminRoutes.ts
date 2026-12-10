@@ -22,6 +22,7 @@ import {
 import { type AuthRequest, requireAuth, requireRole } from '../../middleware/auth.ts';
 import { writeAuditLog } from '../audit.ts';
 import { mapDatabaseError } from '../dbErrors.ts';
+import { getOwnerAdminEmails } from '../ownerAdmins.ts';
 
 /**
  * Platform owner (Super Admin) console API.
@@ -472,8 +473,31 @@ superAdminRouter.patch('/users/:id', async (req: AuthRequest, res) => {
   if (userId === req.profile!.id && parsed.data.status === 'suspended') {
     return res.status(400).json({ error: 'You cannot suspend your own account.' });
   }
-
   try {
+    const targetRows = await db
+      .select({ id: profiles.id, email: profiles.email, role: profiles.role })
+      .from(profiles)
+      .where(eq(profiles.id, userId))
+      .limit(1);
+    if (targetRows.length === 0) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    const target = targetRows[0];
+    const ownerEmails = getOwnerAdminEmails();
+    const isProtectedOwner =
+      target.role === 'super_admin' || ownerEmails.has(target.email.trim().toLowerCase());
+    if (isProtectedOwner) {
+      const attemptsProtectedChange =
+        parsed.data.role !== undefined ||
+        parsed.data.status !== undefined ||
+        parsed.data.locationId !== undefined;
+      if (attemptsProtectedChange) {
+        return res.status(403).json({
+          error: 'Platform owner accounts are protected from role, status and facility changes.',
+        });
+      }
+    }
+
     const updated = await db.transaction(async (tx) => {
       const result = await tx
         .update(profiles)
@@ -482,7 +506,7 @@ superAdminRouter.patch('/users/:id', async (req: AuthRequest, res) => {
           ...(parsed.data.status ? { status: parsed.data.status } : {}),
           updatedAt: new Date(),
         })
-        .where(and(eq(profiles.id, userId), eq(profiles.status, 'active')))
+        .where(eq(profiles.id, userId))
         .returning();
       if (result.length === 0) return null;
 
@@ -491,7 +515,8 @@ superAdminRouter.patch('/users/:id', async (req: AuthRequest, res) => {
           .update(managerLocationAssignments)
           .set({ active: false })
           .where(eq(managerLocationAssignments.managerProfileId, userId));
-        if (parsed.data.locationId) {
+        const finalRole = parsed.data.role ?? target.role;
+        if (parsed.data.locationId && finalRole === 'parking_manager') {
           await tx
             .insert(managerLocationAssignments)
             .values({ managerProfileId: userId, locationId: parsed.data.locationId, active: true })

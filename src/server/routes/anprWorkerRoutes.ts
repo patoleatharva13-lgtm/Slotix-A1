@@ -16,6 +16,7 @@ import { type AuthRequest, requireAuth, requireRole } from '../../middleware/aut
 import { createNotification } from '../notify.ts';
 import { getCameraDirection, resolveEventTypeForDirection } from '../anpr/direction.ts';
 import { hasValidStateCode, validateIndianPlate } from '../anpr/plate.ts';
+import { restartAnprWorkerSupervisor } from '../anpr/workerSupervisor.ts';
 import {
   processAnprEntry,
   processAnprExit,
@@ -531,6 +532,22 @@ anprWorkerRouter.post('/heartbeat', requireWorkerToken, (req, res) => {
   });
   res.json({ ok: true });
 });
+
+/**
+ * POST /api/anpr/worker/restart — restart the Python worker from the console.
+ *
+ * A restart also clears the worker's cooldown and plate-vote buffers, so the
+ * new camera source is scanned immediately.
+ */
+anprWorkerRouter.post(
+  '/restart',
+  requireAuth,
+  requireRole('parking_manager', 'admin'),
+  (_req: AuthRequest, res) => {
+    restartAnprWorkerSupervisor();
+    res.json({ ok: true, restartedAt: new Date().toISOString() });
+  }
+);
 
 /**
  * GET /api/anpr/worker/status — manager view of the Python worker.

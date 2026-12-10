@@ -541,8 +541,8 @@ export function AuthModal({ onClose, initialMode = 'signin', standalone = false 
           )}
 
           <p className="text-[11px] text-[#8B9BA3] text-center leading-relaxed">
-            Managers are assigned their facilities by a Platform Administrator in the Admin
-            Console → Parking Managers.
+            Have a pending invite? Register or sign in with the exact invited email. The invite
+            role and facility assignment will be applied automatically.
           </p>
         </div>
       </motion.div>

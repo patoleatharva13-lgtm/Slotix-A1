@@ -19,15 +19,18 @@ import cv2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from anpr_worker import (  # noqa: E402
+    BLUR_THRESHOLD,
     CONFIDENCE,
+    DETECT_WIDTH,
     DETECTOR_MODEL,
     OCR_MODEL,
-    MAX_WIDTH,
+    OCR_RETRY_CONFIDENCE,
+    correct_indian_plate,
     crop_plate,
-    enhance,
-    normalize_plate,
+    downscale_for_detection,
+    enhance_plate,
+    is_blurry,
     ocr_confidence,
-    validate_plate,
 )
 from fast_alpr import ALPR  # noqa: E402
 
@@ -40,7 +43,10 @@ def main() -> int:
         / "1796754221317-1796753167656-Traffic_Signal.mp4"
     )
     print(f"source: {source}")
-    print(f"models: detector={DETECTOR_MODEL} ocr={OCR_MODEL} threshold={CONFIDENCE} max_width={MAX_WIDTH}")
+    print(
+        f"models: detector={DETECTOR_MODEL} ocr={OCR_MODEL} threshold={CONFIDENCE} "
+        f"detect_width={DETECT_WIDTH} blur={BLUR_THRESHOLD} retry_below={OCR_RETRY_CONFIDENCE}"
+    )
 
     started = time.time()
     alpr = ALPR(detector_model=DETECTOR_MODEL, ocr_model=OCR_MODEL)
@@ -64,30 +70,45 @@ def main() -> int:
         if not ok:
             print(f"t={seconds}s: read failed")
             continue
-        prepared = enhance(frame)
         run_start = time.time()
-        detections = alpr.detector.predict(prepared)
+        detect_frame, scale = downscale_for_detection(frame)
+        detections = alpr.detector.predict(detect_frame)
         results = []
         for detection in detections:
-            plate_crop = crop_plate(prepared, getattr(detection, "bounding_box", None))
+            plate_crop = crop_plate(frame, getattr(detection, "bounding_box", None), scale)
             if plate_crop is None:
                 continue
+            if is_blurry(plate_crop):
+                results.append(("", 0.0, None, 0, True))
+                continue
             ocr = alpr.ocr.predict(plate_crop)
-            if ocr is not None:
-                results.append(ocr)
+            raw = getattr(ocr, "text", "") if ocr is not None else ""
+            confidence = ocr_confidence(ocr) if ocr is not None else 0.0
+            plate, fixes = correct_indian_plate(raw)
+            if plate is None or confidence < OCR_RETRY_CONFIDENCE:
+                enhanced = alpr.ocr.predict(enhance_plate(plate_crop))
+                raw_2 = getattr(enhanced, "text", "") if enhanced is not None else ""
+                confidence_2 = ocr_confidence(enhanced) if enhanced is not None else 0.0
+                plate_2, fixes_2 = correct_indian_plate(raw_2)
+                if plate_2 is not None and (plate is None or confidence_2 > confidence):
+                    raw, confidence, plate, fixes = raw_2, confidence_2, plate_2, fixes_2
+            results.append((raw, confidence, plate, fixes, False))
         elapsed = (time.time() - run_start) * 1000
         if not results:
             print(f"t={seconds}s: no plate ({elapsed:.0f} ms)")
             continue
-        for ocr in results:
-            raw = getattr(ocr, "text", "")
-            confidence = ocr_confidence(ocr)
-            plate = validate_plate(raw)
+        for raw, confidence, plate, fixes, blurred in results:
+            if blurred:
+                print(f"t={seconds}s: blurred plate crop skipped")
+                continue
             verdict = f"ACCEPT {plate}" if plate and confidence >= CONFIDENCE else (
-                "REVIEW " + (plate or normalize_plate(raw)) if plate else "REJECT invalid"
+                "REJECT invalid" if plate is None else f"LOW CONF {plate}"
             )
             hits += 1 if plate and confidence >= CONFIDENCE else 0
-            print(f"t={seconds}s: '{raw}' {confidence:.2f} -> {verdict} ({elapsed:.0f} ms)")
+            print(
+                f"t={seconds}s: raw='{raw}' {confidence:.2f} -> {verdict} "
+                f"fixes={fixes} ({elapsed:.0f} ms)"
+            )
         print(f"t={seconds}s: inference {elapsed:.0f}ms")
 
     cap.release()

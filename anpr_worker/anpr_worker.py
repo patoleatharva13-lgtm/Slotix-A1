@@ -15,12 +15,37 @@ root when python-dotenv is not installed the values must be exported):
                         reported again. Default 5
   ANPR_READ_TIMEOUT_SECONDS  Seconds without a frame before the stream is
                         reopened. Default 3
-  ANPR_MAX_WIDTH        Frame width used for inference. Default 1280
+  ANPR_MAX_WIDTH        Preview frame width. Default 1280
   ANPR_PREVIEW_SECONDS  Seconds between latest-frame uploads. Default 5
-  ANPR_DETECTOR_MODEL   Default yolo-v9-t-384-license-plate-end2end
+  ANPR_CAMERA_REFRESH_SECONDS  Camera list poll for edits. Default 2
+  ANPR_WORKER_STOP_TIMEOUT     Seconds to wait for a replaced camera thread.
+                        Default 8
+
+Camera reload:
+  * The enabled camera list is polled every 2 s. A changed RTSP URL or video
+    path, a disabled camera or a deleted camera stops that camera thread and
+    starts a fresh one, so one camera id never has two readers.
+  * A new thread starts with empty vote and cooldown buffers, so the new source
+    is scanned at once. Each switch logs `[RELOAD] Camera: <name> ...`.
+  * Video files play at their native FPS, loop from frame 0 at the end, and run
+    a quiet `cv2.VideoCapture` path that does not grab frames in a tight loop.
+  ANPR_DETECTOR_MODEL   Default yolo-v9-s-608-license-plate-end2end
   ANPR_OCR_MODEL        Default cct-s-v2-global-model. Measured better than
                         global-plates-mobile-vit-v2-model on the test traffic
                         video (full 10-character Indian reads).
+
+Accuracy pipeline:
+  * Detection runs on a small (640 px) frame only. Plate boxes are mapped back
+    to the full-resolution frame, padded, and cropped there for OCR.
+    ANPR_DETECT_WIDTH (default 640) sets the detection width.
+  * Plate crops are checked for motion blur (ANPR_BLUR_THRESHOLD, default 30),
+    then read twice when confidence is low: raw crop first, then a CLAHE +
+    unsharp-mask crop with small plates upscaled.
+  * Reads are voted in a short window: ANPR_CONSENSUS_WINDOW_SECONDS (1.5) and
+    ANPR_CONSENSUS_MIN_VOTES (2). A plate is posted on two matching reads or
+    when the window closes.
+  * Raw OCR text and the corrected Indian plate are both logged with the
+    confidence, so the gain is easy to check.
 """
 
 from __future__ import annotations
@@ -118,10 +143,23 @@ SAMPLE_SECONDS = max(0.3, env_float("ANPR_SAMPLE_SECONDS", 0.4))
 COOLDOWN_SECONDS = max(1.0, env_float("ANPR_COOLDOWN_SECONDS", 5.0))
 READ_TIMEOUT_SECONDS = max(1.0, env_float("ANPR_READ_TIMEOUT_SECONDS", 3.0))
 MAX_WIDTH = max(320, env_int("ANPR_MAX_WIDTH", 1280))
+# The detector only sees this width. OCR always reads the original frame.
+DETECT_WIDTH = max(320, env_int("ANPR_DETECT_WIDTH", 640))
 PREVIEW_SECONDS = max(1.0, env_float("ANPR_PREVIEW_SECONDS", 5.0))
-DETECTOR_MODEL = env_str("ANPR_DETECTOR_MODEL", "yolo-v9-t-384-license-plate-end2end")
+DETECTOR_MODEL = env_str("ANPR_DETECTOR_MODEL", "yolo-v9-s-608-license-plate-end2end")
 OCR_MODEL = env_str("ANPR_OCR_MODEL", "cct-s-v2-global-model")
-CAMERA_REFRESH_SECONDS = max(5.0, env_float("ANPR_CAMERA_REFRESH_SECONDS", 15.0))
+# Laplacian variance below this means a blurred plate crop; do not OCR it.
+BLUR_THRESHOLD = max(0.0, env_float("ANPR_BLUR_THRESHOLD", 30.0))
+# Below this confidence a second OCR pass runs on the enhanced crop.
+OCR_RETRY_CONFIDENCE = min(0.99, env_float("ANPR_RETRY_CONFIDENCE", 0.80))
+# Multi-frame voting window and the votes needed to post before it closes.
+CONSENSUS_WINDOW_SECONDS = max(0.4, env_float("ANPR_CONSENSUS_WINDOW_SECONDS", 1.5))
+CONSENSUS_MIN_VOTES = max(1, env_int("ANPR_CONSENSUS_MIN_VOTES", 2))
+# Padding around the detected box, so edge characters are never clipped.
+PLATE_PAD = min(0.20, max(0.05, env_float("ANPR_PLATE_PADDING", 0.12)))
+# A short poll keeps the worker in step with camera edits in the Manager UI.
+CAMERA_REFRESH_SECONDS = max(1.0, env_float("ANPR_CAMERA_REFRESH_SECONDS", 2.0))
+WORKER_STOP_TIMEOUT_SECONDS = max(2.0, env_float("ANPR_WORKER_STOP_TIMEOUT", 8.0))
 # Retry a paused or starting stream often, so it starts scanning as soon as the
 # phone app accepts the connection.
 RECONNECT_SECONDS = max(1.0, env_float("ANPR_RECONNECT_SECONDS", 3.0))
@@ -135,6 +173,16 @@ STATE_CODES = {
 
 STANDARD_PLATE = re.compile(r"^[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4}$")
 BH_PLATE = re.compile(r"^[0-9]{2}BH[0-9]{4}[A-Z]{1,2}$")
+
+# Positional OCR confusions. Letters are expected in the state code and the
+# series, digits in the district code and the last four registration digits.
+TO_LETTER = {"0": "O", "1": "I", "8": "B", "5": "S", "2": "Z", "6": "G"}
+TO_DIGIT = {
+    "O": "0", "D": "0", "Q": "0", "I": "1", "L": "1", "B": "8",
+    "S": "5", "Z": "2", "G": "6", "T": "7",
+}
+# A correction cost this high means the character cannot be fixed safely.
+IMPOSSIBLE_FIX = 40
 
 HEADERS = {"X-ANPR-Worker-Token": WORKER_TOKEN}
 HTTP = requests.Session()
@@ -190,6 +238,57 @@ def probe_rtsp_port(url: str, timeout: float = 2.0) -> Optional[str]:
         return f"{host}:{port} refused or timed out ({reason})"
 
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".m4v", ".webm", ".ts")
+
+
+def clean_source(raw: str) -> str:
+    """Strip pasted quotes and spaces, and use `/` so OpenCV opens the path.
+
+    Windows Explorer copies paths with backslashes, and a copied path often
+    arrives wrapped in quotes. OpenCV and FFmpeg prefer `/` separators.
+    """
+    text = (raw or "").strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+    if text.lower().startswith(("rtsp://", "rtmp://", "http://", "https://")):
+        return re.sub(r"\s+", "", text)
+    return text.replace("\\", "/").strip()
+
+
+def resolve_source(raw: str, username: str = "", password: str = "") -> str:
+    """Turn a camera form value into what cv2.VideoCapture() needs."""
+    source = clean_source(raw)
+    if not source or source.isdigit():
+        return source
+    if source.lower().startswith(("rtsp://", "rtmp://")):
+        return merge_credentials(source, username, password)
+    if source.lower().startswith(("http://", "https://")):
+        return source
+    if not os.path.isabs(source):
+        source = os.path.join(PROJECT_ROOT, source)
+    return os.path.normpath(source).replace("\\", "/")
+
+
+def is_video_source(source: str) -> bool:
+    lowered = (source or "").lower()
+    if not lowered or source.isdigit():
+        return False
+    if lowered.startswith(("rtsp://", "rtmp://", "http://", "https://")):
+        return False
+    return lowered.endswith(VIDEO_EXTENSIONS)
+
+
+def source_hint(raw: str) -> str:
+    """Short label for the reload log: the file name or the full stream URL."""
+    text = clean_source(raw)
+    if not text:
+        return "(no source)"
+    if text.lower().startswith(("rtsp://", "rtmp://", "http://", "https://")):
+        return text
+    return os.path.basename(text) or text
+
+
 def merge_credentials(url: str, username: str, password: str) -> str:
     """Add the camera sign-in to a stream URL, percent-encoding it.
 
@@ -220,9 +319,120 @@ def normalize_plate(raw: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", (raw or "").upper())[:12]
 
 
+def _fix_char(char: str, to_digit: bool) -> tuple:
+    """Return the expected character type and the cost of the fix."""
+    if to_digit:
+        if char.isdigit():
+            return char, 0
+        if char in TO_DIGIT:
+            return TO_DIGIT[char], 1
+        return char, IMPOSSIBLE_FIX
+    if char.isalpha():
+        return char, 0
+    if char in TO_LETTER:
+        return TO_LETTER[char], 1
+    return char, IMPOSSIBLE_FIX
+
+
+def _bharat_candidate(text: str) -> Optional[tuple]:
+    """Correct and return a `22 BH 0000 AA` Bharat series plate."""
+    if len(text) not in (9, 10):
+        return None
+    if text[2] not in ("B", "8") or text[3] != "H":
+        return None
+    cost = 0
+    prefix = ""
+    for char in text[:2]:
+        fixed, step = _fix_char(char, True)
+        prefix += fixed
+        cost += step
+    digits = ""
+    for char in text[4:8]:
+        fixed, step = _fix_char(char, True)
+        digits += fixed
+        cost += step
+    tail = ""
+    for char in text[8:]:
+        fixed, step = _fix_char(char, False)
+        tail += fixed
+        cost += step
+    if cost >= IMPOSSIBLE_FIX:
+        return None
+    if not (prefix.isdigit() and digits.isdigit() and tail.isalpha()):
+        return None
+    return f"{prefix}BH{digits}{tail}", cost
+
+
+def _standard_candidates(text: str):
+    """Yield (rank, cost, plate) for every district/series split.
+
+    `rank` adds a small prior: Indian plates mostly use a two-digit district and
+    a one- or two-letter series, so an even-cost split with a three-letter series
+    and a one-digit district is less likely to be the real reading.
+    """
+    length = len(text)
+    for district in (2, 1):
+        for series in (1, 2, 3):
+            if 2 + district + series + 4 != length:
+                continue
+            cost = 0
+            state = ""
+            for char in text[:2]:
+                fixed, step = _fix_char(char, False)
+                state += fixed
+                cost += step
+            district_text = ""
+            for char in text[2 : 2 + district]:
+                fixed, step = _fix_char(char, True)
+                district_text += fixed
+                cost += step
+            series_text = ""
+            for char in text[2 + district : 2 + district + series]:
+                fixed, step = _fix_char(char, False)
+                series_text += fixed
+                cost += step
+            tail = ""
+            for char in text[-4:]:
+                fixed, step = _fix_char(char, True)
+                tail += fixed
+                cost += step
+            if cost >= IMPOSSIBLE_FIX or state not in STATE_CODES:
+                continue
+            rank = (cost + (1 if series == 3 else 0), 0 if district == 2 else 1, series)
+            yield rank, cost, f"{state}{district_text}{series_text}{tail}"
+
+
+def correct_indian_plate(raw: str) -> tuple:
+    """Return (plate or None, number of corrected characters).
+
+    Strips `IND` hologram noise, drops characters that cannot belong to an
+    Indian plate, then fixes the known digit/letter confusions by position.
+    """
+    text = re.sub(r"[^A-Z0-9]", "", (raw or "").upper())[:14]
+    if not text:
+        return None, 0
+    for noise in ("IND", "1ND"):
+        while text.startswith(noise) and len(text) - len(noise) >= 8:
+            text = text[len(noise) :]
+    # A stray leading `I` is the left hologram strip read as a letter.
+    if len(text) > 10 and text[0] == "I":
+        text = text[1:]
+    if len(text) < 8 or len(text) > 10:
+        return None, 0
+    bharat = _bharat_candidate(text)
+    if bharat is not None:
+        return bharat[0], bharat[1]
+    best = min(_standard_candidates(text), key=lambda item: item[0], default=None)
+    if best is None:
+        return None, 0
+    return best[2], best[1]
+
+
 def validate_plate(raw: str) -> Optional[str]:
-    """Return the normalized plate only when it is a real Indian format."""
-    plate = normalize_plate(raw)
+    """Return the corrected plate only when it is a real Indian format."""
+    plate, _fixes = correct_indian_plate(raw)
+    if plate is None:
+        return None
     if BH_PLATE.match(plate):
         return plate
     if STANDARD_PLATE.match(plate) and plate[:2] in STATE_CODES:
@@ -257,6 +467,73 @@ def enhance(frame: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
 
 
+def enhance_plate(crop: np.ndarray, upscale_below: int = 180) -> np.ndarray:
+    """Clean a small plate crop: grayscale, CLAHE, unsharp mask, upscale.
+
+    Headlight glare, shadows and a low-resolution crop are the main sources of
+    wrong characters. This keeps the work on a few hundred pixels, so it stays
+    cheap enough for the live loop.
+    """
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    width = gray.shape[1]
+    if width < upscale_below:
+        factor = min(3.0, upscale_below / float(max(1, width)))
+        gray = cv2.resize(
+            gray, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC
+        )
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    gray = clahe.apply(gray)
+    blurred = cv2.GaussianBlur(gray, (0, 0), 1.2)
+    gray = cv2.addWeighted(gray, 1.6, blurred, -0.6, 0)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def is_blurry(crop: np.ndarray) -> bool:
+    """True when Laplacian variance says the plate crop is motion-blurred."""
+    if BLUR_THRESHOLD <= 0:
+        return False
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var()) < BLUR_THRESHOLD
+
+
+def downscale_for_detection(frame: np.ndarray) -> tuple:
+    """Return (small detection frame, factor to map boxes back to full size)."""
+    height, width = frame.shape[:2]
+    if width <= DETECT_WIDTH:
+        return frame, 1.0
+    scale = DETECT_WIDTH / float(width)
+    resized = cv2.resize(
+        frame, (DETECT_WIDTH, int(round(height * scale))), interpolation=cv2.INTER_AREA
+    )
+    return resized, 1.0 / scale
+
+
+def box_tuple(box: Any, scale: float = 1.0) -> Optional[tuple]:
+    try:
+        return (
+            float(box.x1) * scale,
+            float(box.y1) * scale,
+            float(box.x2) * scale,
+            float(box.y2) * scale,
+        )
+    except Exception:
+        return None
+
+
+def box_iou(first: tuple, second: tuple) -> float:
+    x1 = max(first[0], second[0])
+    y1 = max(first[1], second[1])
+    x2 = min(first[2], second[2])
+    y2 = min(first[3], second[3])
+    overlap = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if overlap <= 0:
+        return 0.0
+    area_a = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    area_b = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+    union = area_a + area_b - overlap
+    return overlap / union if union > 0 else 0.0
+
+
 def encode_jpeg(image: np.ndarray, quality: int = 80) -> Optional[str]:
     ok, buffer = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     if not ok:
@@ -264,14 +541,21 @@ def encode_jpeg(image: np.ndarray, quality: int = 80) -> Optional[str]:
     return base64.b64encode(buffer.tobytes()).decode("ascii")
 
 
-def crop_plate(frame: np.ndarray, box: Any) -> Optional[np.ndarray]:
+def crop_plate(
+    frame: np.ndarray, box: Any, scale: float = 1.0, pad_ratio: float = None
+) -> Optional[np.ndarray]:
+    """Crop a padded plate from `frame`, mapping a small-frame box with `scale`."""
     try:
-        x1, y1, x2, y2 = int(box.x1), int(box.y1), int(box.x2), int(box.y2)
+        x1 = int(round(float(box.x1) * scale))
+        y1 = int(round(float(box.y1) * scale))
+        x2 = int(round(float(box.x2) * scale))
+        y2 = int(round(float(box.y2) * scale))
     except Exception:
         return None
     height, width = frame.shape[:2]
-    pad_x = max(4, int((x2 - x1) * 0.12))
-    pad_y = max(4, int((y2 - y1) * 0.18))
+    pad = PLATE_PAD if pad_ratio is None else pad_ratio
+    pad_x = max(6, int(round((x2 - x1) * pad)))
+    pad_y = max(6, int(round((y2 - y1) * pad * 1.3)))
     x1 = max(0, x1 - pad_x)
     y1 = max(0, y1 - pad_y)
     x2 = min(width, x2 + pad_x)
@@ -296,6 +580,23 @@ class CameraConfig:
     password: str
     zone: str
     enabled: bool
+    updated_at: str = ""
+
+    def signature(self) -> tuple:
+        """Everything that decides which stream this camera worker must read."""
+        return (
+            self.source_type,
+            clean_source(self.rtsp_url),
+            clean_source(self.video_path),
+            self.username,
+            self.password,
+            self.enabled,
+            str(self.updated_at or ""),
+        )
+
+    def source_label(self) -> str:
+        raw = self.video_path if self.source_type == "video" else self.rtsp_url
+        return source_hint(raw or self.rtsp_url or self.video_path)
 
 
 @dataclass
@@ -308,9 +609,35 @@ class WorkerState:
     accepted: int = 0
     rejected_low_confidence: int = 0
     rejected_invalid_plate: int = 0
+    rejected_blurry: int = 0
     duplicates: int = 0
     last_error: str = ""
     reconnects: int = 0
+
+
+@dataclass
+class PlateRead:
+    """One corrected OCR read, kept until the vote window closes."""
+
+    raw: str
+    plate: str
+    confidence: float
+    fixes: int
+    crop: np.ndarray
+    box: tuple = (0.0, 0.0, 0.0, 0.0)
+    frame: Optional[np.ndarray] = None
+    seen_at: float = 0.0
+    count: int = 1
+
+
+@dataclass
+class PendingPlate:
+    """Votes for one tracked plate region on one camera."""
+
+    box: tuple
+    first_seen: float
+    last_seen: float = 0.0
+    votes: Dict[str, PlateRead] = field(default_factory=dict)
 
 
 class CameraWorker(threading.Thread):
@@ -321,23 +648,20 @@ class CameraWorker(threading.Thread):
         self.stop_event = stop_event
         self.state = WorkerState()
         self.recent: Dict[str, float] = {}
+        self.pending: List[PendingPlate] = []
         self._last_preview = 0.0
         self._last_heartbeat = 0.0
+        self._last_reject_log = 0.0
 
     # -- stream helpers ----------------------------------------------------
 
     def _source(self) -> str:
         """The stream URL, local file path or webcam index, cleaned up."""
         if self.camera.source_type == "video":
-            source = (self.camera.video_path or self.camera.rtsp_url or "").strip()
+            raw = self.camera.video_path or self.camera.rtsp_url or ""
         else:
-            source = (self.camera.rtsp_url or "").strip()
-        source = re.sub(r"\s+", "", source)
-        if not source or source.isdigit():
-            return source
-        if not source.lower().startswith(("rtsp://", "rtmp://")):
-            return source
-        return merge_credentials(source, self.camera.username, self.camera.password)
+            raw = self.camera.rtsp_url or self.camera.video_path or ""
+        return resolve_source(raw, self.camera.username, self.camera.password)
 
     def _try_open_rtsp(
         self, source: str, transport: str
@@ -456,6 +780,10 @@ class CameraWorker(threading.Thread):
 
         if not os.path.exists(source):
             self.state.last_error = f"Video file not found: {source}"
+            log(
+                f"[VIDEO] Camera: {self.camera.name} file not found -> {source}. "
+                "Check the path in the Manager camera form."
+            )
             return None
 
         # Local MP4s can hit an ffmpeg internal assertion in the threaded
@@ -626,13 +954,35 @@ class CameraWorker(threading.Thread):
             log(f"camera {self.camera.id} worker stopped")
 
     def _stream_loop(self, cap: cv2.VideoCapture) -> None:
-        is_video = self.camera.source_type == "video"
+        source = self._source()
+        is_video = self.camera.source_type == "video" or is_video_source(source)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not 1.0 <= fps <= 240.0:
+            fps = 25.0
+        frame_interval = 1.0 / fps
         last_frame_at = time.time()
 
+        if is_video:
+            log(
+                f"[VIDEO] Camera: {self.camera.name} playing "
+                f"{os.path.basename(source)} ({fps:.1f} fps, {total_frames} frames, "
+                "loops at the end)"
+            )
+
         while not self.stop_event.is_set():
+            started = time.time()
             try:
-                frame = self._read_latest(cap)
+                if is_video:
+                    # Read the file one frame at a time at its own speed. A tight
+                    # grab() loop skips whole scenes or can freeze the decoder.
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        self.stop_event.wait(0.2)
+                        continue
+                else:
+                    frame = self._read_latest(cap)
             except Exception as exc:
                 frame = None
                 self.state.last_error = f"Read error: {exc}"
@@ -659,19 +1009,17 @@ class CameraWorker(threading.Thread):
             self.state.frames_read += 1
             self.state.last_frame_at = last_frame_at
 
-            prepared: Optional[np.ndarray] = None
             try:
-                prepared = enhance(frame)
-                self._process(prepared)
+                self._process(frame)
             except Exception as exc:
                 self.state.last_error = f"Frame error: {exc}"
                 log(f"camera {self.camera.id}: frame error (continuing): {exc}")
 
             now = time.time()
-            if prepared is not None and now - self._last_preview >= PREVIEW_SECONDS:
+            if now - self._last_preview >= PREVIEW_SECONDS:
                 self._last_preview = now
                 try:
-                    self._post_preview(prepared)
+                    self._post_preview(enhance(frame))
                 except Exception:
                     pass
             try:
@@ -679,73 +1027,176 @@ class CameraWorker(threading.Thread):
             except Exception:
                 pass
 
-            if is_video and total_frames > 0:
+            if is_video:
                 try:
                     position = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
-                    if position >= total_frames - 1:
+                    if total_frames > 0 and position >= total_frames - 1:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 except Exception:
                     pass
+                # Pace to the native FPS. Slow inference simply plays the clip
+                # a little slower instead of skipping scenes.
+                elapsed = time.time() - started
+                self.stop_event.wait(max(0.0, frame_interval - elapsed))
+            else:
+                self.stop_event.wait(SAMPLE_SECONDS)
 
-            self.stop_event.wait(SAMPLE_SECONDS)
+    def _ocr(self, image: np.ndarray) -> tuple:
+        """Run OCR on one crop and return (raw text, mean confidence)."""
+        ocr = self.alpr.ocr.predict(image)
+        if ocr is None:
+            return "", 0.0
+        return (getattr(ocr, "text", "") or ""), ocr_confidence(ocr)
+
+    def _read_crop(self, crop: np.ndarray, box: tuple, frame: np.ndarray, now: float) -> Optional[PlateRead]:
+        """Read a sharp full-resolution plate crop, with one enhanced retry."""
+        raw, confidence = self._ocr(crop)
+        plate, fixes = correct_indian_plate(raw)
+        used = crop
+
+        weak = plate is None or confidence < OCR_RETRY_CONFIDENCE
+        if weak:
+            enhanced = enhance_plate(crop)
+            raw_2, confidence_2 = self._ocr(enhanced)
+            plate_2, fixes_2 = correct_indian_plate(raw_2)
+            better = plate_2 is not None and (
+                plate is None
+                or confidence_2 > confidence + 0.01
+                or (confidence_2 >= confidence - 0.01 and fixes_2 < fixes)
+            )
+            if better:
+                raw, confidence, plate, fixes, used = (
+                    raw_2, confidence_2, plate_2, fixes_2, enhanced
+                )
+
+        if plate is None:
+            self.state.rejected_invalid_plate += 1
+            if confidence >= CONFIDENCE and now - self._last_reject_log >= 1.0:
+                self._last_reject_log = now
+                log(
+                    f"[SCANNING] Camera: {self.camera.name} | raw='{raw}' "
+                    f"conf={confidence:.2f} -> no Indian plate format"
+                )
+            return None
+
+        return PlateRead(
+            raw=raw,
+            plate=plate,
+            confidence=confidence,
+            fixes=fixes,
+            crop=used,
+            box=box,
+            frame=frame,
+            seen_at=now,
+        )
 
     def _process(self, frame: np.ndarray) -> None:
-        """Detect plates, then read each padded crop.
+        """Detect on the small frame, read padded crops from the full frame.
 
-        Two stages are used on purpose: reading the padded crop directly gave
-        cleaner Indian plates than the one-shot helper, which cropped tighter.
+        Stage 1 runs the end-to-end detector on a 640 px wide copy. Stage 2 maps
+        every box back to the original HD frame, pads it, and reads that sharp
+        patch. Reading a downscaled frame loses thin Indian characters.
         """
+        now = time.time()
+        self._flush_votes(now)
+
+        detect_frame, scale = downscale_for_detection(frame)
+        reads: List[PlateRead] = []
         try:
             with INFER_LOCK:
-                detections = self.alpr.detector.predict(frame)
-                best = None
+                detections = self.alpr.detector.predict(detect_frame)
                 for detection in detections:
-                    plate_crop = crop_plate(frame, getattr(detection, "bounding_box", None))
+                    raw_box = getattr(detection, "bounding_box", None)
+                    plate_crop = crop_plate(frame, raw_box, scale)
                     if plate_crop is None:
                         continue
-                    ocr = self.alpr.ocr.predict(plate_crop)
-                    if ocr is None:
+                    if is_blurry(plate_crop):
+                        self.state.rejected_blurry += 1
                         continue
-                    confidence = ocr_confidence(ocr)
-                    if best is None or confidence > best[1]:
-                        best = (getattr(ocr, "text", "") or "", confidence, detection, plate_crop)
+                    full_box = box_tuple(raw_box, scale) or (0.0, 0.0, 0.0, 0.0)
+                    read = self._read_crop(plate_crop, full_box, frame, now)
+                    if read is None:
+                        continue
+                    self.state.detections += 1
+                    self.state.last_detection_at = now
+                    reads.append(read)
         except Exception as exc:  # keep the stream alive on a model error
             self.state.last_error = f"Inference error: {exc}"
             log(f"camera {self.camera.id}: inference error: {exc}")
             return
 
-        if best is None:
-            return
+        for read in reads:
+            self._feed_vote(read, now)
+        self._flush_votes(time.time())
 
-        text, confidence, detection, crop = best
-        self.state.detections += 1
-        self.state.last_detection_at = time.time()
+    # -- multi-frame consensus ---------------------------------------------
 
-        if confidence < CONFIDENCE:
+    def _feed_vote(self, read: PlateRead, now: float) -> None:
+        """Add one read to the tracked region with the largest box overlap."""
+        region: Optional[PendingPlate] = None
+        best_overlap = 0.0
+        for pending in self.pending:
+            overlap = box_iou(pending.box, read.box)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                region = pending
+        if region is None or best_overlap < 0.2:
+            region = PendingPlate(box=read.box, first_seen=now, last_seen=now)
+            self.pending.append(region)
+            # A busy frame must not keep old full-resolution frames in memory.
+            del self.pending[:-16]
+        region.last_seen = now
+        region.box = read.box
+
+        vote = region.votes.get(read.plate)
+        if vote is None:
+            region.votes[read.plate] = read
+        elif read.confidence >= vote.confidence:
+            read.count = vote.count + 1
+            region.votes[read.plate] = read
+        else:
+            vote.count += 1
+
+    def _flush_votes(self, now: Optional[float] = None, force: bool = False) -> None:
+        """Post the winning plate once it has votes or the window has closed."""
+        now = now if now is not None else time.time()
+        remaining: List[PendingPlate] = []
+        for pending in self.pending:
+            votes = sorted(
+                pending.votes.values(), key=lambda item: (item.count, item.confidence), reverse=True
+            )
+            top = votes[0] if votes else None
+            if top is None:
+                continue
+            closed = now - pending.first_seen >= CONSENSUS_WINDOW_SECONDS
+            if top.count >= CONSENSUS_MIN_VOTES or closed or force:
+                log(
+                    f"[SCANNING] Camera: {self.camera.name} | raw='{top.raw}' "
+                    f"conf={top.confidence:.2f} -> corrected={top.plate} "
+                    f"fixes={top.fixes} votes={top.count}/{sum(v.count for v in votes)}"
+                )
+                self._accept(top)
+            elif now - pending.last_seen <= CONSENSUS_WINDOW_SECONDS * 2:
+                remaining.append(pending)
+        self.pending = remaining
+
+    def _accept(self, read: PlateRead) -> None:
+        """Apply the confidence and cooldown gates, then post the scan."""
+        if read.confidence < CONFIDENCE:
             self.state.rejected_low_confidence += 1
             return
 
-        plate = validate_plate(text)
-        if plate is None:
-            self.state.rejected_invalid_plate += 1
-            log(
-                f"[SCANNING] Camera: {self.camera.name} | ignored "
-                f"'{text}' ({confidence:.2f})"
-            )
-            return
-
         now = time.time()
-        last_seen = self.recent.get(plate, 0.0)
-        if now - last_seen < COOLDOWN_SECONDS:
+        if now - self.recent.get(read.plate, 0.0) < COOLDOWN_SECONDS:
             self.state.duplicates += 1
             return
 
-        if self._post_scan(plate, confidence, crop, frame, text):
-            self.recent[plate] = now
+        if self._post_scan(read.plate, read.confidence, read.crop, read.frame, read.raw):
+            self.recent[read.plate] = now
             self.state.accepted += 1
             log(
                 f"[SCANNING] Camera: {self.camera.name} | "
-                f"Detected: {plate} ({confidence:.2f})"
+                f"Detected: {read.plate} ({read.confidence:.2f})"
             )
 
 
@@ -798,9 +1249,28 @@ def fetch_cameras() -> List[CameraConfig]:
                 password=str(row.get("password") or ""),
                 zone=str(row.get("zone") or ""),
                 enabled=bool(row.get("enabled")),
+                updated_at=str(row.get("updatedAt") or ""),
             )
         )
     return cameras
+
+
+def retire_worker(worker: CameraWorker, timeout: float = None) -> bool:
+    """Stop one camera thread and release its stream before a new one starts.
+
+    A new thread for the same camera starts only after this returns True, so two
+    readers can never run on one camera id.
+    """
+    wait = WORKER_STOP_TIMEOUT_SECONDS if timeout is None else timeout
+    worker.stop_event.set()
+    worker.join(wait)
+    if worker.is_alive():
+        log(
+            f"camera {worker.camera.id}: old worker did not stop in {wait:.0f}s; "
+            "the new source waits"
+        )
+        return False
+    return True
 
 
 def main() -> int:
@@ -842,22 +1312,46 @@ def main() -> int:
             wanted = {camera.id: camera for camera in cameras if camera.enabled}
 
             for camera_id in list(workers.keys()):
-                if camera_id not in wanted:
-                    log(f"camera {camera_id} disabled or removed, stopping worker")
-                    workers[camera_id].stop_event.set()
-                    workers.pop(camera_id, None)
+                worker = workers[camera_id]
+                new_config = wanted.get(camera_id)
+                if new_config is None:
+                    log(
+                        f"[RELOAD] Camera: {worker.camera.name} removed or disabled "
+                        "-> stopping worker"
+                    )
+                    if retire_worker(worker):
+                        workers.pop(camera_id, None)
+                    continue
+                if new_config.signature() != worker.camera.signature():
+                    log(
+                        f"[RELOAD] Camera: {new_config.name} switched source -> "
+                        f"{new_config.source_label()} (was {worker.camera.source_label()})"
+                    )
+                    if retire_worker(worker):
+                        workers.pop(camera_id, None)
+                    else:
+                        # Keep exactly one thread per camera; retry on the next poll.
+                        continue
+                else:
+                    # Same source: refresh the label only, never another thread.
+                    worker.camera = new_config
 
             for camera_id, camera in wanted.items():
                 existing = workers.get(camera_id)
-                if existing and existing.is_alive():
-                    existing.camera = camera
+                if existing is not None and existing.is_alive():
                     continue
-                if existing:
+                if existing is not None:
                     # A dead thread must be replaced, not kept as a corpse.
-                    log(f"camera {camera_id} worker thread is not alive, restarting it")
-                worker = CameraWorker(camera, alpr, stop_event)
+                    log(f"camera {camera_id} worker thread died, starting it again")
+                    retire_worker(existing)
+                    workers.pop(camera_id, None)
+                worker = CameraWorker(camera, alpr, threading.Event())
                 workers[camera_id] = worker
                 worker.start()
+                log(
+                    f"[SCANNING] Camera: {camera.name} worker started -> "
+                    f"{camera.source_label()}"
+                )
 
             log(f"monitoring {len(workers)} camera(s)")
         except Exception as exc:  # never let camera bookkeeping stop the loop

@@ -442,12 +442,18 @@ function ManageUserForm({
   const [role, setRole] = useState(user.role);
   const [status, setStatus] = useState(user.status);
   const [locationId, setLocationId] = useState(user.locationId ? String(user.locationId) : '');
+  const protectedOwner = user.role === 'super_admin';
 
   return (
     <div className="flex flex-1 flex-col">
       <div className="flex-1 space-y-3 p-5">
         <Field label="Role">
-          <select className={inputClass} value={role} onChange={(e) => setRole(e.target.value)}>
+          <select
+            className={inputClass}
+            value={role}
+            disabled={protectedOwner}
+            onChange={(e) => setRole(e.target.value)}
+          >
             <option value="normal_user">Customer</option>
             <option value="parking_manager">Parking Manager</option>
             <option value="admin">Parking Owner</option>
@@ -458,6 +464,7 @@ function ManageUserForm({
           <select
             className={inputClass}
             value={locationId}
+            disabled={protectedOwner}
             onChange={(e) => setLocationId(e.target.value)}
           >
             <option value="">Unassigned</option>
@@ -469,7 +476,12 @@ function ManageUserForm({
           </select>
         </Field>
         <Field label="Account status">
-          <select className={inputClass} value={status} onChange={(e) => setStatus(e.target.value)}>
+          <select
+            className={inputClass}
+            value={status}
+            disabled={protectedOwner}
+            onChange={(e) => setStatus(e.target.value)}
+          >
             <option value="active">Active</option>
             <option value="suspended">Suspended</option>
           </select>
@@ -487,7 +499,7 @@ function ManageUserForm({
         <button
           type="button"
           className={primaryBtn}
-          disabled={busy}
+          disabled={busy || protectedOwner}
           onClick={() =>
             void onSave(user, {
               role,

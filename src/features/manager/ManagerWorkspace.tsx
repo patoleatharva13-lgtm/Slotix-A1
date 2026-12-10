@@ -1246,6 +1246,26 @@ export function ManagerWorkspace({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      title="Restart the local ANPR worker and clear its plate cooldowns"
+                      onClick={() => {
+                        void apiRequest<{ ok: boolean }>('/api/anpr/worker/restart', { method: 'POST' })
+                          .then(() =>
+                            notify('ANPR worker restarted. It rescans every camera now.', 'success')
+                          )
+                          .catch((err: unknown) =>
+                            notify(
+                              err instanceof Error ? err.message : 'Unable to restart the ANPR worker.',
+                              'error'
+                            )
+                          );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#32383B] bg-[#111A1E] hover:border-[#1CD4C6] px-3 py-1.5 text-xs font-semibold text-[#DCE6E9] cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Restart Worker
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setShowCameraForm(true);
                         resetNewCamera('rtsp');

@@ -131,20 +131,34 @@ localAuthRouter.post('/register', async (req, res) => {
     }
 
     const passwordHash = await hashPassword(password);
+    const isPendingInvite = existingByEmail.length > 0 && existingByEmail[0].status === 'invited';
     const role =
-      accountType === 'super_admin' && isOwnerAdminEmail(email)
-        ? 'super_admin'
-        : isOwnerAdminEmail(email)
-          ? 'admin'
-          : accountType
-            ? ROLE_FOR_ACCOUNT_TYPE[accountType]
-            : 'normal_user';
+      isPendingInvite
+        ? (existingByEmail[0].role as 'normal_user' | 'parking_manager' | 'admin')
+        : accountType === 'super_admin' && isOwnerAdminEmail(email)
+          ? 'super_admin'
+          : isOwnerAdminEmail(email)
+            ? 'admin'
+            : accountType
+              ? ROLE_FOR_ACCOUNT_TYPE[accountType]
+              : 'normal_user';
 
     let profileRow = existingByEmail[0];
     if (profileRow) {
+      if (profileRow.status !== 'invited' && profileRow.status !== 'active') {
+        return res.status(409).json({
+          error: 'This account is not available for registration.',
+        });
+      }
       const updated = await db
         .update(profiles)
-        .set({ fullName, phone, role, updatedAt: new Date() })
+        .set({
+          fullName,
+          phone,
+          role,
+          status: 'active',
+          updatedAt: new Date(),
+        })
         .where(eq(profiles.id, profileRow.id))
         .returning();
       profileRow = updated[0];
@@ -240,6 +254,16 @@ localAuthRouter.post('/login', async (req, res) => {
     }
     if (profile.status !== 'active') {
       return res.status(403).json({ error: 'Your account is suspended. Contact platform support.' });
+    }
+    if (isOwnerAdminEmail(profile.email) && profile.role !== 'super_admin') {
+      const promoted = await db
+        .update(profiles)
+        .set({ role: 'super_admin', updatedAt: new Date() })
+        .where(eq(profiles.id, profile.id))
+        .returning();
+      if (promoted.length > 0) {
+        profile.role = promoted[0].role;
+      }
     }
     // The sign-in page picks an account type; refuse a mismatch instead of
     // silently opening a different workspace than the one chosen.
